@@ -56,7 +56,7 @@ class Queue:
         try:
             row = self.db.execute(
                 "SELECT id FROM jobs WHERE state='queued' AND (? OR id NOT LIKE 'workout-%') "
-                "ORDER BY created,id LIMIT 1",
+                "ORDER BY created,rowid LIMIT 1",
                 (bool(allow_automatic),),
             ).fetchone()
             if row:
@@ -66,6 +66,17 @@ class Queue:
             self.db.rollback()
             raise
         return self.job(row[0]) if row else None
+
+    def absorb(self, job_id):
+        with self.db:
+            self.db.execute("UPDATE jobs SET state='absorbed' WHERE id=?", (job_id,))
+
+    def requeue(self, job_id):
+        with self.db:
+            self.db.execute(
+                "UPDATE jobs SET state='queued',thread_id=NULL,turn_id=NULL WHERE id=?",
+                (job_id,),
+            )
 
     def attach_turn(self, job_id, thread_id, turn_id):
         with self.db:

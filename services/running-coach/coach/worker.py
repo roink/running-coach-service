@@ -4,13 +4,17 @@ import asyncio
 import datetime
 import hmac
 import json
+import logging
 import os
+import time
 from pathlib import Path
 
 from aiohttp import web
 
-from coach.appserver import AppServer
+from coach.appserver import AppServer, RPCRejected
 from coach.queue import Queue
+
+LOG = logging.getLogger(__name__)
 
 RESULT_SCHEMA = {
     "type": "object",
@@ -32,12 +36,15 @@ class Worker:
         self.token = token
         self.rpc = AppServer()
         self.ready = False
+        self.work_available = asyncio.Event()
+        self.thread_id = None
 
     async def run(self):
         await self.rpc.start()
         thread_id = self.queue.get("thread_id")
         if thread_id:
             await self.rpc.request("thread/resume", {"threadId": thread_id, **self.policy()})
+            self.thread_id = thread_id
         self.ready = True
         # Automatic replay could repeat memory writes. Recovery is explicit until
         # thread/read reconciliation has proven the previous turn's outcome.
@@ -56,11 +63,15 @@ class Worker:
             if (self.queue.get("turn_count") or 0) >= 60:
                 await asyncio.sleep(60)
                 continue
+            self.work_available.clear()
             job = self.queue.claim(
                 allow_automatic=(self.queue.get("automatic_turn_count") or 0) < 6
             )
             if job is None:
-                await asyncio.sleep(1)
+                try:
+                    await asyncio.wait_for(self.work_available.wait(), 1)
+                except TimeoutError:
+                    pass
                 continue
             try:
                 await self.analyze(job)
@@ -74,14 +85,11 @@ class Worker:
         baseline = (self.workspace / "AGENTS.md").read_text()
         if len(baseline) > 32_000:
             raise ValueError("Memory file exceeds context budget")
-        policy = self.policy()
-        thread_id = self.queue.get("thread_id")
-        if thread_id:
-            await self.rpc.request("thread/resume", {"threadId": thread_id, **policy})
-        else:
-            response = await self.rpc.request("thread/start", policy)
-            thread_id = response["thread"]["id"]
-            self.queue.set("thread_id", thread_id)
+        if self.thread_id is None:
+            response = await self.rpc.request("thread/start", self.policy())
+            self.thread_id = response["thread"]["id"]
+            self.queue.set("thread_id", self.thread_id)
+        thread_id = self.thread_id
         prompt = (
             "Athlete context for this turn:\n"
             + "\n--- AGENTS.md ---\n"
@@ -91,17 +99,11 @@ class Worker:
             + "\nRequest:\n"
             + job["payload"]["text"]
         )
-        inputs = [{"type": "text", "text": prompt}]
-        for relative in job["payload"].get("images", []):
-            candidate = (self.incoming / relative).resolve(strict=True)
-            if not candidate.is_relative_to(self.incoming) or not candidate.is_file():
-                raise ValueError("Invalid image input path")
-            inputs.append({"type": "localImage", "path": str(candidate)})
         response = await self.rpc.request(
             "turn/start",
             {
                 "threadId": thread_id,
-                "input": inputs,
+                "input": self.turn_input(prompt, job["payload"].get("images", [])),
                 "cwd": str(self.workspace),
                 "approvalPolicy": "never",
                 "sandboxPolicy": {"type": "externalSandbox", "networkAccess": "enabled"},
@@ -115,15 +117,69 @@ class Worker:
             )
         turn_id = response["turn"]["id"]
         self.queue.attach_turn(job["id"], thread_id, turn_id)
+        started = time.monotonic()
+        LOG.info(
+            "Coach job %s started after %.3fs in worker",
+            job["id"][:16],
+            time.time() - job["created"],
+        )
+        finished = asyncio.Event()
+        steering = asyncio.create_task(self.steer_followups(thread_id, turn_id, finished))
         try:
             answer = await self.rpc.final_answer(thread_id, turn_id)
         except TimeoutError:
+            finished.set()
             await self.rpc.request("turn/interrupt", {"threadId": thread_id, "turnId": turn_id})
             raise
+        finally:
+            finished.set()
+            self.work_available.set()
+            await steering
         result = json.loads(answer)
         if not isinstance(result.get("text"), str) or not isinstance(result.get("images"), list):
             raise ValueError("Invalid final response")
         self.queue.complete(job["id"], result)
+        LOG.info("Coach job %s completed in %.3fs", job["id"][:16], time.monotonic() - started)
+
+    def turn_input(self, prompt, images):
+        inputs = [{"type": "text", "text": prompt}]
+        for relative in images:
+            candidate = (self.incoming / relative).resolve(strict=True)
+            if not candidate.is_relative_to(self.incoming) or not candidate.is_file():
+                raise ValueError("Invalid image input path")
+            inputs.append({"type": "localImage", "path": str(candidate)})
+        return inputs
+
+    async def steer_followups(self, thread_id, turn_id, finished):
+        while not finished.is_set():
+            self.work_available.clear()
+            job = self.queue.claim(allow_automatic=False)
+            if job is None:
+                await self.work_available.wait()
+                continue
+            self.queue.attach_turn(job["id"], thread_id, turn_id)
+            try:
+                payload = job["payload"]
+                response = await self.rpc.request(
+                    "turn/steer",
+                    {
+                        "threadId": thread_id,
+                        "expectedTurnId": turn_id,
+                        "input": self.turn_input(payload["text"], payload.get("images", [])),
+                    },
+                    timeout=10,
+                )
+                if response.get("turnId") != turn_id:
+                    raise ValueError("Unexpected steering acknowledgement")
+            except RPCRejected:
+                # The turn may have finished between claiming the job and sending it.
+                self.queue.requeue(job["id"])
+                return
+            except Exception as error:
+                # An unacknowledged request may have been applied before disconnection.
+                self.queue.hold(job["id"], type(error).__name__)
+                return
+            self.queue.absorb(job["id"])
 
     def policy(self):
         return {
@@ -189,7 +245,8 @@ class Worker:
             or any(not isinstance(item, str) or len(item) > 200 for item in images)
         ):
             raise web.HTTPBadRequest(text="Invalid images")
-        self.queue.enqueue(job_id, {"text": payload["text"], "images": images})
+        if self.queue.enqueue(job_id, {"text": payload["text"], "images": images}):
+            self.work_available.set()
         return web.json_response({"id": job_id, "state": self.queue.job(job_id)["state"]})
 
     async def status(self, request):
@@ -200,6 +257,8 @@ class Worker:
 
 
 def main():
+    logging.basicConfig(level=logging.WARNING)
+    LOG.setLevel(logging.INFO)
     if os.environ.get("COACH_EXTERNAL_SANDBOX") != "confirmed":
         raise SystemExit("Worker must run in the verified deployment sandbox")
     token = Path(os.environ["COACH_TOKEN_FILE"]).read_text().strip()

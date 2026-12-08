@@ -54,6 +54,7 @@ class Gateway:
         self.client.restore_login(config["user_id"], config["device_id"], config["access_token"])
         self.client.add_event_callback(self.receive, (RoomMessageText, RoomEncryptedImage))
         self.session = None
+        self.work_available = asyncio.Event()
 
     def trusted_sender(self, event):
         devices = self.config.get("trusted_devices", {}).get(event.sender, {})
@@ -87,7 +88,9 @@ class Gateway:
         if len(text) > 32_000:
             LOG.warning("Ignored oversized Matrix message")
             return
-        self.queue.enqueue(job_id, {"text": text, "images": images})
+        if self.queue.enqueue(job_id, {"text": text, "images": images}):
+            LOG.info("Coach job %s received from Matrix", job_id[:16])
+            self.work_available.set()
 
     async def download(self, mxc):
         parsed = urlsplit(mxc)
@@ -137,10 +140,8 @@ class Gateway:
                     self.client.verify_device(device)
 
     async def process(self):
-        if self.config.get("proactive_enabled"):
-            await self.poll_workouts()
         for row in self.queue.db.execute(
-            "SELECT id FROM jobs WHERE state IN ('queued','running') ORDER BY created"
+            "SELECT id FROM jobs WHERE state IN ('queued','running') ORDER BY created,rowid"
         ).fetchall():
             job = self.queue.job(row[0])
             headers = {"Authorization": "Bearer " + self.config["worker_token"]}
@@ -159,6 +160,8 @@ class Gateway:
                 status = await response.json()
             if status["state"] == "completed":
                 self.queue.complete(job["id"], status["result"])
+            elif status["state"] == "absorbed":
+                self.queue.absorb(job["id"])
             elif status["state"] == "needs_review":
                 self.queue.complete(
                     job["id"],
@@ -305,9 +308,44 @@ class Gateway:
                     "UPDATE messages SET sent=1 WHERE job_id=? AND part=?", (job["id"], row["part"])
                 )
         self.queue.mark_delivered(job["id"])
+        LOG.info(
+            "Coach job %s delivered after %.3fs in gateway",
+            job["id"][:16],
+            time.time() - job["created"],
+        )
+
+    async def process_jobs(self):
+        while True:
+            self.work_available.clear()
+            try:
+                await self.process()
+            except Exception as error:
+                LOG.warning("Gateway job processing deferred: %s", type(error).__name__)
+                await asyncio.sleep(2)
+                continue
+            pending = self.queue.db.execute(
+                "SELECT 1 FROM jobs WHERE state IN ('queued','running','completed') LIMIT 1"
+            ).fetchone()
+            if pending:
+                try:
+                    await asyncio.wait_for(self.work_available.wait(), 0.5)
+                except TimeoutError:
+                    pass
+            else:
+                await self.work_available.wait()
+
+    async def process_workouts(self):
+        while True:
+            try:
+                await self.poll_workouts()
+                self.work_available.set()
+            except Exception as error:
+                LOG.warning("Workout polling deferred: %s", type(error).__name__)
+            await asyncio.sleep(60)
 
     async def run(self):
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=45)) as self.session:
+            tasks = []
             try:
                 if self.client.should_upload_keys:
                     await self.client.keys_upload()
@@ -330,7 +368,10 @@ class Gateway:
                             await self.client.keys_upload()
                         if self.client.outgoing_to_device_messages:
                             await self.client.send_to_device_messages()
-                        await self.process()
+                        if not tasks:
+                            tasks.append(asyncio.create_task(self.process_jobs()))
+                            if self.config.get("proactive_enabled"):
+                                tasks.append(asyncio.create_task(self.process_workouts()))
                         heartbeat = self.state / "sync-health.json"
                         temporary = heartbeat.with_suffix(".tmp")
                         temporary.write_text(json.dumps({"last_success": time.time()}))
@@ -339,12 +380,16 @@ class Gateway:
                         LOG.warning("Gateway operation deferred: %s", type(error).__name__)
                         await asyncio.sleep(10)
             finally:
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
                 await self.client.close()
                 self.queue.close()
 
 
 def main():
     logging.basicConfig(level=logging.WARNING)
+    LOG.setLevel(logging.INFO)
     config = json.loads(Path(os.environ["COACH_MATRIX_CONFIG"]).read_text())
     gateway = Gateway(config, Path("/state"), Path("/incoming"), Path("/exports"))
     asyncio.run(run_service(gateway.run()))

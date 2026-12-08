@@ -69,6 +69,8 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
         gateway.state = Path(self.enterContext(tempfile.TemporaryDirectory()))
         gateway.queue = Mock()
         gateway.queue.get.return_value = "saved-cursor"
+        gateway.config = {}
+        gateway.work_available = asyncio.Event()
         gateway.process = AsyncMock()
         gateway.client = SimpleNamespace(
             should_upload_keys=False,
@@ -98,6 +100,90 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(requests[0].kwargs["since"], "saved-cursor")
         self.assertEqual(gateway.client.close.await_count, 2)
         self.assertEqual(gateway.queue.close.call_count, 2)
+
+    async def test_completion_is_delivered_while_matrix_sync_is_waiting(self):
+        gateway = Gateway.__new__(Gateway)
+        gateway.state = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        gateway.queue = Queue(gateway.state / "queue.sqlite3")
+        gateway.queue.enqueue("chat", {"text": "Hi"})
+        gateway.config = {"worker_token": "fixture", "worker_url": "http://worker"}
+        gateway.work_available = asyncio.Event()
+        syncing = asyncio.Event()
+        delivered = asyncio.Event()
+
+        async def sync(**kwargs):
+            if kwargs["full_state"]:
+                return SyncResponse.from_dict({"next_batch": "cursor"})
+            syncing.set()
+            await asyncio.Future()
+
+        class WorkerResponse:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            def raise_for_status(self):
+                pass
+
+            async def json(self):
+                await syncing.wait()
+                return {"state": "completed", "result": {"text": "Hi", "images": []}}
+
+        async def deliver(job):
+            self.assertTrue(syncing.is_set())
+            self.assertEqual(job["result"]["text"], "Hi")
+            gateway.queue.mark_delivered(job["id"])
+            delivered.set()
+
+        gateway.client = SimpleNamespace(
+            should_upload_keys=False, outgoing_to_device_messages=[], sync=sync, close=AsyncMock()
+        )
+        gateway.deliver = deliver
+        session = AsyncMock()
+        session.__aenter__.return_value = SimpleNamespace(
+            post=Mock(return_value=WorkerResponse()), get=Mock(return_value=WorkerResponse())
+        )
+        with patch("coach.gateway.aiohttp.ClientSession", return_value=session):
+            task = asyncio.create_task(gateway.run())
+            try:
+                await asyncio.wait_for(delivered.wait(), 1)
+                self.assertEqual(gateway.queue.job("chat")["state"], "delivered")
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+    async def test_absorbed_worker_job_does_not_send_a_matrix_reply(self):
+        class Status:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            def raise_for_status(self):
+                pass
+
+            async def json(self):
+                return {"state": "absorbed"}
+
+        gateway = Gateway.__new__(Gateway)
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        gateway.queue = Queue(root / "queue.sqlite3")
+        self.addCleanup(gateway.queue.close)
+        gateway.queue.enqueue("followup", {"text": "Extra context", "images": []})
+        gateway.config = {"worker_token": "fixture", "worker_url": "http://worker"}
+        gateway.session = SimpleNamespace(
+            post=Mock(return_value=Status()), get=Mock(return_value=Status())
+        )
+        gateway.deliver = AsyncMock()
+        await gateway.process()
+        await gateway.process()
+        self.assertEqual(gateway.queue.job("followup")["state"], "absorbed")
+        gateway.session.post.assert_called_once()
+        gateway.session.get.assert_called_once()
+        gateway.deliver.assert_not_awaited()
 
     async def test_retry_reuses_ciphertext_and_transaction_without_rerunning_analysis(self):
         class Response:

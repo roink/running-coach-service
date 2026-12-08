@@ -8,6 +8,10 @@ class RPCError(RuntimeError):
     pass
 
 
+class RPCRejected(RPCError):
+    """The app server explicitly rejected an RPC request."""
+
+
 class AppServer:
     def __init__(
         self,
@@ -84,7 +88,7 @@ class AppServer:
                     future = self.pending.get(message["id"])
                     if future is not None and not future.done():
                         if "error" in message:
-                            future.set_exception(RPCError(str(message["error"])))
+                            future.set_exception(RPCRejected(str(message["error"])))
                         else:
                             future.set_result(message.get("result", {}))
                 elif message.get("method") in {
